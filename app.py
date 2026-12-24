@@ -28,6 +28,10 @@ try:
     for _k, _v in st.secrets.items():
         if isinstance(_v, str) and _k not in os.environ:
             os.environ[_k] = _v
+        elif hasattr(_v, "items"):
+            for _sk, _sv in _v.items():
+                if isinstance(_sv, str) and _sk not in os.environ:
+                    os.environ[_sk] = _sv
 except Exception:
     pass
 
@@ -50,16 +54,23 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # Database Setup
-DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/olist_db")
-db_url_clean = DB_URL.replace("postgresql+psycopg2://", "postgresql://")
+def _get_db_url():
+    raw = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/olist_db")
+    return raw.replace("postgresql+psycopg2://", "postgresql://")
+
+
+db_url_clean = _get_db_url()
+
 
 def get_db():
+    url = _get_db_url()
     try:
-        conn = psycopg2.connect(db_url_clean, connect_timeout=8)
+        conn = psycopg2.connect(url, connect_timeout=8)
         conn.close()
-        return True
-    except Exception:
-        return False
+        return True, ""
+    except Exception as exc:
+        safe_host = url.split("@")[-1].split("/")[0] if "@" in url else "localhost:5432"
+        return False, f"Host: `{safe_host}` | Error: `{str(exc).splitlines()[0]}`"
 
 @st.cache_data
 def load_verified_benchmark():
@@ -162,11 +173,13 @@ with st.sidebar:
     st.caption("3B Specialized Text-to-SQL + Self-Healing")
 
     # DB Status
-    conn_check = get_db()
+    conn_check, conn_err = get_db()
     if conn_check:
         st.success("🟢 PostgreSQL Connected (`olist_db`)")
     else:
         st.error("🔴 PostgreSQL Disconnected")
+        if conn_err:
+            st.caption(conn_err)
 
     st.markdown("---")
     st.subheader("💡 Verified Benchmark Questions")

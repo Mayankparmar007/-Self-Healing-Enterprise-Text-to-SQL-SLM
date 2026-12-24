@@ -18,7 +18,10 @@ DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:543
 db_url_clean = DB_URL.replace("postgresql+psycopg2://", "postgresql://")
 
 class SelfHealingSQLAgent:
-    def __init__(self, db_url=db_url_clean):
+    def __init__(self, db_url=None):
+        if db_url is None:
+            raw_url = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/olist_db")
+            db_url = raw_url.replace("postgresql+psycopg2://", "postgresql://")
         self.conn = psycopg2.connect(db_url)
         self.conn.autocommit = False
 

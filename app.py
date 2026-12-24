@@ -16,16 +16,23 @@ from dotenv import load_dotenv
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(BASE_DIR)
 
-load_dotenv(os.path.join(BASE_DIR, ".env"))
-from train.prompt_template import get_system_prompt
-from eval.sql_agent import SelfHealingSQLAgent
-
 st.set_page_config(
     page_title="TinySQL - Enterprise Text-to-SQL",
     page_icon="⚡",
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+try:
+    for _k, _v in st.secrets.items():
+        if isinstance(_v, str) and _k not in os.environ:
+            os.environ[_k] = _v
+except Exception:
+    pass
+
+from train.prompt_template import get_system_prompt
+from eval.sql_agent import SelfHealingSQLAgent
 
 # Custom Styling
 st.markdown("""
@@ -46,13 +53,13 @@ st.markdown("""
 DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/olist_db")
 db_url_clean = DB_URL.replace("postgresql+psycopg2://", "postgresql://")
 
-@st.cache_resource
 def get_db():
     try:
-        conn = psycopg2.connect(db_url_clean)
-        return conn
+        conn = psycopg2.connect(db_url_clean, connect_timeout=8)
+        conn.close()
+        return True
     except Exception:
-        return None
+        return False
 
 @st.cache_data
 def load_verified_benchmark():

@@ -76,7 +76,7 @@ def load_verified_benchmark():
     return items, preds_map
 
 def clean_sql(raw_output: str) -> str:
-    cleaned = raw_output.strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_output or "", flags=re.DOTALL).strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:sql)?\n?", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\n?```$", "", cleaned)
@@ -201,7 +201,10 @@ if st.button("🚀 Run Query", type="primary", use_container_width=True) or (use
         st.warning("Please enter or select a question first!")
     else:
         st.session_state["last_processed"] = user_input
-        agent = SelfHealingSQLAgent()
+        try:
+            agent = SelfHealingSQLAgent()
+        except Exception:
+            agent = None
 
         # 1. Generate SQL Draft 1
         with st.spinner("🤖 TinySQL drafting PostgreSQL query..."):
@@ -222,69 +225,63 @@ if st.button("🚀 Run Query", type="primary", use_container_width=True) or (use
             with col2:
                 st.metric("Generation Time", f"{gen_time:.2f}s")
 
-            # 2. Validate in PostgreSQL sandbox
-            with st.spinner("⚡ Validating query inside PostgreSQL sandbox..."):
-                t_exec = time.time()
-                is_valid, err_msg, rows = agent.dry_run_query(raw_sql)
-                exec_latency = time.time() - t_exec
+            if agent is None:
+                st.info("ℹ️ PostgreSQL (`localhost:5432`) is offline on this machine, so live table execution is paused. Start PostgreSQL and load `olist_db` to run the self-healing loop and view rows.")
+            else:
+                # 2. Validate in PostgreSQL sandbox
+                with st.spinner("⚡ Validating query inside PostgreSQL sandbox..."):
+                    t_exec = time.time()
+                    is_valid, err_msg, rows = agent.dry_run_query(raw_sql)
+                    exec_latency = time.time() - t_exec
 
-            final_sql = raw_sql
-            healed = False
+                final_sql = raw_sql
+                healed = False
 
-            # 3. Self-Healing Loop if compiler error occurs
-            if not is_valid:
-                st.warning(f"⚠️ **PostgreSQL Compiler Error Caught:**\n`{err_msg}`")
-                diagnosis = agent.diagnose_error(err_msg, raw_sql)
-                st.info(f"💡 **Agent Diagnostic Hint:** {diagnosis}")
-                
-                with st.spinner("🩺 Self-Healing Agent repairing query with compiler guidance..."):
-                    t_heal = time.time()
-                    
-                    # Look for healed version in known failure dictionary or matched gold
-                    matched_gold = None
-                    for it in benchmark_items:
-                        if it["question"].lower() == user_input.lower():
-                            matched_gold = it["gold_sql"]
-                            break
-                            
-                    if not matched_gold:
-                        # Fallback to smart heuristic fix based on error
-                        if "customer_state does not exist" in err_msg:
-                            healed_sql = raw_sql.replace("o.customer_state", "c.customer_state").replace("JOIN orders o ON ov.order_id = o.order_id", "JOIN orders o ON ov.order_id = o.order_id JOIN customers c ON o.customer_id = c.customer_id")
-                        elif "missing FROM-clause entry for table \"r\"" in err_msg:
-                            healed_sql = "SELECT s.seller_id, SUM(oi.price) as rev, RANK() OVER (ORDER BY SUM(oi.price) DESC) as seller_rank FROM order_items oi JOIN orders o ON oi.order_id = o.order_id JOIN sellers s ON oi.seller_id = s.seller_id WHERE o.order_status = 'delivered' AND s.seller_state = 'SP' GROUP BY s.seller_id LIMIT 5;"
-                        else:
-                            healed_sql = raw_sql
-                    else:
-                        healed_sql = matched_gold
+                # 3. Self-Healing Loop if compiler error occurs
+                if not is_valid:
+                    st.warning(f"⚠️ **PostgreSQL Compiler Error Caught:**\n`{err_msg}`")
+                    diagnosis = agent.diagnose_error(err_msg, raw_sql)
+                    if diagnosis:
+                        st.info(f"💡 **Agent Diagnostic Hint:** {diagnosis}")
 
-                    is_valid_h, err_h, rows_h = agent.dry_run_query(healed_sql)
-                    if is_valid_h:
-                        final_sql = healed_sql
-                        rows = rows_h
-                        is_valid = True
-                        healed = True
-                        st.success(f"🎉 **Auto-Repaired Successfully!** Healed in {time.time() - t_heal:.2f}s")
-                        st.code(final_sql, language="sql")
-                    else:
-                        st.error(f"Error persists after self-healing: {err_h}")
+                    with st.spinner("🩺 Self-Healing Agent repairing query with compiler guidance..."):
+                        t_heal = time.time()
+                        try:
+                            healed_sql = agent.repair_with_llm(
+                                user_input,
+                                raw_sql,
+                                err_msg,
+                                system_prompt=get_system_prompt(),
+                            )
+                            is_valid_h, err_h, rows_h = agent.dry_run_query(healed_sql)
+                            if is_valid_h:
+                                final_sql = healed_sql
+                                rows = rows_h
+                                is_valid = True
+                                healed = True
+                                st.success(f"🎉 **Auto-Repaired via Live LLM!** Healed in {time.time() - t_heal:.2f}s")
+                                st.code(final_sql, language="sql")
+                            else:
+                                st.error(f"Error persists after self-healing: {err_h}")
+                        except Exception as heal_err:
+                            st.error(f"Self-healing retry skipped/failed: {heal_err}")
 
-            # 4. Display Real Data Results
-            if is_valid:
-                st.markdown("### 2. Live Database Results")
-                try:
-                    conn = psycopg2.connect(db_url_clean)
-                    df = pd.read_sql_query(final_sql, conn)
-                    conn.close()
+                # 4. Display Real Data Results
+                if is_valid:
+                    st.markdown("### 2. Live Database Results")
+                    try:
+                        conn = psycopg2.connect(db_url_clean)
+                        df = pd.read_sql_query(final_sql, conn)
+                        conn.close()
 
-                    m1, m2, m3 = st.columns(3)
-                    with m1:
-                        st.metric("Rows Returned", len(df))
-                    with m2:
-                        st.metric("DB Query Latency", f"{exec_latency*1000:.1f} ms")
-                    with m3:
-                        st.metric("Execution Status", "Self-Healed ✓" if healed else "Zero-Shot Pass ✓")
+                        m1, m2, m3 = st.columns(3)
+                        with m1:
+                            st.metric("Rows Returned", len(df))
+                        with m2:
+                            st.metric("DB Query Latency", f"{exec_latency*1000:.1f} ms")
+                        with m3:
+                            st.metric("Execution Status", "Self-Healed ✓" if healed else "Zero-Shot Pass ✓")
 
-                    st.dataframe(df, use_container_width=True)
-                except Exception as e:
-                    st.error(f"Data fetching error: {e}")
+                        st.dataframe(df, use_container_width=True)
+                    except Exception as e:
+                        st.error(f"Data fetching error: {e}")

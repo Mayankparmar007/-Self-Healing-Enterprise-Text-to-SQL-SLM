@@ -38,7 +38,7 @@ def load_data():
 
         # Convert date columns to proper datetime
         for col in df.columns:
-            if "date" in col or "timestamp" in col:
+            if "date" in col or "timestamp" in col or col.endswith("_at"):
                 df[col] = pd.to_datetime(df[col], errors='coerce')
 
         # Push to PostgreSQL

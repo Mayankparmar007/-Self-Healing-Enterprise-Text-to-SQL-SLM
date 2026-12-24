@@ -79,6 +79,39 @@ Rewrite the SQL query to completely resolve this error. Return ONLY the raw vali
 """
         return prompt.strip()
 
+    def repair_with_llm(
+        self,
+        question: str,
+        broken_sql: str,
+        error_msg: str,
+        system_prompt: str = "",
+    ) -> str:
+        """Calls configured OpenAI-compatible endpoint to repair failed SQL using compiler feedback."""
+        api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        if not api_key or api_key.startswith("none") or api_key == "your-openai-key-here":
+            raise RuntimeError("No live OPENAI_API_KEY configured for LLM self-healing.")
+
+        from openai import OpenAI
+
+        base_url = os.getenv("OPENAI_BASE_URL", "https://api.groq.com/openai/v1")
+        model = os.getenv("GROQ_MODEL", os.getenv("OPENAI_MODEL", "qwen/qwen3.8-27b"))
+        client = OpenAI(api_key=api_key, base_url=base_url)
+
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append(
+            {"role": "user", "content": self.build_correction_prompt(question, broken_sql, error_msg)}
+        )
+
+        resp = client.chat.completions.create(model=model, messages=messages, temperature=0.0)
+        raw = resp.choices[0].message.content or ""
+        cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```(?:sql)?\n?", "", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(r"\n?```$", "", cleaned)
+        return cleaned.strip()
+
     def simulate_self_healing(self, failed_cases):
         """
         Tests the self-healing logic on our known failure cases.

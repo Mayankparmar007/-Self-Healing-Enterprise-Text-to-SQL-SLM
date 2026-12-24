@@ -20,6 +20,8 @@ sys.path.append(BASE_DIR)
 
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 from scripts.verify_gold import get_deterministic_hash
+from eval.sql_agent import SelfHealingSQLAgent
+from train.prompt_template import get_system_prompt
 
 DB_URL = os.getenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/olist_db")
 db_url_clean = DB_URL.replace("postgresql+psycopg2://", "postgresql://")
@@ -66,6 +68,8 @@ def run_evaluation(predictions_file, output_csv=None, agentic_healing=False):
 
     conn = psycopg2.connect(db_url_clean)
     cur = conn.cursor()
+    healer = SelfHealingSQLAgent() if agentic_healing else None
+    sys_prompt = get_system_prompt() if agentic_healing else ""
 
     category_stats = defaultdict(lambda: {"total": 0, "correct": 0, "errors": 0, "mismatches": 0, "refusals": 0})
     detailed_rows = []
@@ -164,18 +168,59 @@ def run_evaluation(predictions_file, output_csv=None, agentic_healing=False):
             except Exception as e:
                 conn.rollback()
                 err_line = str(e).splitlines()[0]
-                status = "FAIL_EXECUTION_ERROR"
-                error_msg = err_line
-                overall_syntax_errors += 1
-                category_stats[category]["errors"] += 1
-                failure_gallery.append({
-                    "id": qid,
-                    "category": category,
-                    "question": question,
-                    "predicted": predicted_sql,
-                    "gold": gold_sql,
-                    "reason": f"PostgreSQL execution error: {err_line}"
-                })
+                if agentic_healing and healer is not None:
+                    try:
+                        healed_sql = healer.repair_with_llm(question, predicted_sql, str(e), sys_prompt)
+                        if is_safe_sql(healed_sql):
+                            pred_hash, _ = get_deterministic_hash(cur, healed_sql)
+                            gold_hash, _ = get_deterministic_hash(cur, gold_sql)
+                            if pred_hash == gold_hash:
+                                status = "PASS_HEALED"
+                                is_pass = True
+                                predicted_sql = healed_sql
+                                category_stats[category]["correct"] += 1
+                                overall_correct += 1
+                            else:
+                                status = "FAIL_HEALED_MISMATCH"
+                                category_stats[category]["mismatches"] += 1
+                                failure_gallery.append({
+                                    "id": qid,
+                                    "category": category,
+                                    "question": question,
+                                    "predicted": healed_sql,
+                                    "gold": gold_sql,
+                                    "reason": f"Self-healed SQL ran but mismatched gold (orig err: {err_line})"
+                                })
+                        else:
+                            status = "FAIL_UNSAFE"
+                            overall_unsafe += 1
+                    except Exception as heal_exc:
+                        conn.rollback()
+                        status = "FAIL_EXECUTION_ERROR"
+                        error_msg = f"{err_line} | Heal failed: {str(heal_exc).splitlines()[0]}"
+                        overall_syntax_errors += 1
+                        category_stats[category]["errors"] += 1
+                        failure_gallery.append({
+                            "id": qid,
+                            "category": category,
+                            "question": question,
+                            "predicted": predicted_sql,
+                            "gold": gold_sql,
+                            "reason": f"PostgreSQL execution error: {err_line}"
+                        })
+                else:
+                    status = "FAIL_EXECUTION_ERROR"
+                    error_msg = err_line
+                    overall_syntax_errors += 1
+                    category_stats[category]["errors"] += 1
+                    failure_gallery.append({
+                        "id": qid,
+                        "category": category,
+                        "question": question,
+                        "predicted": predicted_sql,
+                        "gold": gold_sql,
+                        "reason": f"PostgreSQL execution error: {err_line}"
+                    })
 
         mark = "✓" if is_pass else "✗"
         print(f"[{idx+1:2d}/{len(preds)}] Q{qid:3d} [{category:13s}] {mark} {status} {('('+error_msg+')') if error_msg else ''}")
@@ -204,7 +249,8 @@ def run_evaluation(predictions_file, output_csv=None, agentic_healing=False):
         acc = (stats["correct"] / stats["total"] * 100) if stats["total"] > 0 else 0.0
         print(f"{cat:18s} | {stats['correct']:8d} | {stats['total']:6d} | {acc:9.1f}%")
     print("-" * 70)
-    print(f"{'OVERALL (RAW)':18s} | {overall_correct:8d} | {total_count:6d} | {overall_acc:9.1f}%")
+    label = "OVERALL (AGENTIC)" if agentic_healing else "OVERALL (RAW)"
+    print(f"{label:18s} | {overall_correct:8d} | {total_count:6d} | {overall_acc:9.1f}%")
     print("=" * 70)
     print(f"PostgreSQL Execution Errors: {overall_syntax_errors}")
     print(f"Unsafe Queries Blocked     : {overall_unsafe}")
